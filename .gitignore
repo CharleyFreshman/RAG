@@ -1,5 +1,7 @@
-ckpt_tmp.csv
 __pycache__/
-deploy_rag.bat
 .env
 *.ckpt.jsonl
+csv/
+submission_*.csv
+.tmp/
+上传.bat
