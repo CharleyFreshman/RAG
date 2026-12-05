@@ -1,109 +1,66 @@
-# 基于文献的事实验证系统 — 技术报告
+# 基于文献的事实验证（QASPER）— 技术报告
 
-**任务**：给定文献库 original_data.csv（QASPER），对 test 中每条陈述输出
-`review_id + section_name + label(1真/0伪)`。评分：review_id+section_name 全对才计检索分，再看 label。
+**任务**：给定文献库 `original_data.csv`（21841 个章节），对 test 中每条陈述输出
+`review_id + section_name + label(1 真 / 0 伪)`。评分要求文献与章节全对，再看 label。
 
-## 架构
+**成绩**：线上 0.794（榜单最高 0.95）。
+
+## 方案
 
 ```
-test 陈述 ──> 检索 (rag_fact_verify.py): IDF词面打分, 文献argmax → 段落argmax
-         ──> 判定 (rag_llm_api.py + rag_run_audit.py): LLM 只输出 1/0
-              └─ LLM 失败(重试1次仍败) → pattern 规则回退
-         ──> submission_test.csv
+陈述 ──> 分词 ──> BM25 全库打分(21841 章节) ──> top1 即 review_id + section_name
+       └─> 前 3 段原文 + 陈述 ──> LLM 只输出 {"label": 0/1} ──> submission_bm25_tinybert.csv
 ```
 
-## 核心文件
+两段式：**定位交给检索，判定交给 LLM**。主文件 `rag_bm25_tinybert.py`，Vanda 上 8 并发跑完 1975 条去重陈述约 7 分钟。
 
-| 文件 | 职责 |
-|---|---|
-| `rag_fact_verify.py` | 语料加载/IDF/检索/pattern标签；支持 `--limit/--out` |
-| `rag_llm_api.py` | 多平台模型管线 `OpinionAnalyzer`，禁止跨平台 fallback |
-| `rag_run_audit.py` | 流水线（检索→LLM→审计），`run()` 并行 + 明细落盘 |
+## 结果
 
-## 技术细节
-
-### 数据格式
-
-- `original_data.csv`：`id, title, abstract, full_text`；`full_text` 是 Python dict 字面量字符串，`ast.literal_eval` 解析为 `{section_name: [...], paragraphs: [[...]]}`，逐节配对。
-- `train.csv`：`ans, review_id, section_name, label`（金标三元组）；`test.csv`：`ID, raw_input`；提交格式 `ID, review_id, section_name, label`。
-
-### 检索（rag_fact_verify.py）
-
-- **分词**：`[a-z]+` 正则、小写、长度>2、去 sklearn 英文停用词。
-- **IDF**：`log((N+1)/(df+1)) + 1`，df 按"词是否出现在该文档"统计。
-- **打分（V5）**：文献级 `0.5·doc覆盖 + 1.0·max段落覆盖 + 0.5·title+abstract覆盖`，覆盖 = 查询词命中该索引的 IDF 之和；argmax 选文献，文献内按段落覆盖 argmax 选 section。
-- **无命中兜底**：返回 None 时取语料首篇首节，保证提交行完整。
-
-### Pattern 回退标签（LLM 失败时）
-
-四个失真信号加权：数字缺失 −3、否定错配 −2、反转结构（rather than/instead of）未现 −3、量词夸大 −3；`score ≥ −2` 判 1，否则 0；检索文本为空强势判 0。train 网格搜索调参，label acc≈0.63。
-
-### LLM 判定（rag_run_audit.py + rag_llm_api.py）
-
-- **Prompt**：SYSTEM 规则（1=忠实转述 / 0=矛盾·夸大·改数字量词否定）+ 段落原文（`--max-sec-chars` 默认 3500）+ 陈述；要求只输出单字符，解析取响应第一个 `[01]`。
-- **辅助提取**（默认开）：先用 `auto` 模型抽取陈述相关关键句拼进主 prompt；该平台停用后静默返回空串，不影响主判定。
-- **容错**：调用经 64 线程池提交，`result(timeout=150)` 防挂起；失败自动重试一次，仍失败回退 pattern（明细 `src` 列区分）；NIM 偶发 `content=None` 已加 `(content or '')` 保护。
-- **管线**：`MODEL_PIPELINE` 每项绑定唯一平台，禁止跨平台 fallback，防免费额度被错误平台消耗；参数统一 `temp=0.2, max_tokens=256/512`（freellm 曾拒绝 2048）。
-
-### 续跑与并行
-
-- **追加续跑**（默认）：`_count_done` 数 `submission_test.csv` 已有行数，从进度后预测 `--next N`（0=剩余全部），防重复烧额度；`--fresh` 忽略进度全量重跑。
-- **checkpoint**：并行结果每 25 条落盘 `ckpt_tmp.csv`（`.gitignore` 排除），正常结束即删除；train 审计先存明细 CSV 再统计，防统计崩溃丢结果。
-- **并行**：`--workers` 控制并发；明细含 `t_retr/t_llm/model/src/pchars` 供事后审计。
-
-## 实测结果（train，重试机制生效后重跑）
-
-| 批次 | 检索 | 标签·检索正确前提 | 端到端(Kaggle口径) |
+| 口径 | 定位 | 判定 | 端到端 |
 |---|---|---|---|
-| 1-100 | 82% | 93.9% | 77% |
-| 101-200 | 73% | 94.5% | 69% |
-| 201-300 | 83% | 89.2% | 74% |
-| 301-400 | 76% | 93.4% | 71% |
-| **1-400 合并** | **78.5%** | **92.7%** | **72.8%** |
+| train 200 条 | 0.785 | 0.815 | 0.635 |
+| test（线上） | — | — | **0.794** |
 
-- 检索是确定性词面匹配，全量 1000 条统计 77.6%。金标 8% 文献不在语料中（词面上限≈92%）；已测试 top2聚合/联合argmax/bigram/词干等 10 种变体均无提升，词袋到顶，再提分需语义向量检索。
-- 错例大头是检索 MISS（词面信号弱，如公式占位段落），其次 LLM 判错；pattern 回退 44/400=11% 贡献少量错误。
-- 提交：前 500 条 100% LLM 判定，label 分布 0=278 / 1=222。
+- 上下文条数：CTX=1 → 0.610，CTX=3 → **0.635**，CTX=5 → 0.620。
+- 判定模型对比（同 100 条）：`nemotron-3.5-bolt-e4b` 0.670 / 0.5s 每条，优于 `ultra-550b` 0.650 / 25s 每条。
+- 提交分布 label 0=1133 / 1=851（train 基准 503/497，模型偏保守）。
 
-## 模型管线（全部免费，令牌走环境变量）
+## 关键取舍
 
-```
-生效:
-1. NIM nemotron-3-super-120b-a12b  主力, ~2s/条 (ultra-550b/253b 已于 8/30 404下架)
-2. openrouter nemotron-3-ultra:free 备用, 额度恢复自动生效
+1. **定位不给 LLM**：让模型在 20 条候选里选编号时，它基本退化成选第 1 条，定位准确率仅 0.60，低于 BM25 全库 argmax 的 0.785。
+2. **弃用 TinyBERT 重排**：cross-encoder 重排把 top1 压到 0.615，还不如纯 BM25（hit@20 0.83 但 top1 更差），顺带省掉 4.5s/条 的 CPU 开销和 `sentence-transformers` 依赖。
+3. **LLM 只做二分类**：prompt 压到 4k 字符级，输出稳定可解析；不用 `response_format`（NIM 不支持），解析按 `label` 字段 → 首个 0/1 数字逐级降级。
+4. **后端容错**：按 `NIM → OpenRouter → DeepSeek` 取第一个有令牌的后端；连续失败的后端本轮停用，避免逐条撞 401/429；全挂时回退「数字缺失 / 否定错配」规则判定，保证提交完整。
+5. **续跑**：结果按陈述落 `*.ckpt.jsonl`，中断后重跑自动跳过已完成条目。
 
-已停用(代码注释保留, 随时可恢复):
-- mistral mistral-small-latest  免费层持续 429 (code 1300), 实际 0 判定
-- gemini-3.6-flash  免费层要求绑定结算, 两轮尝试后 9/25 弃用
-- freellm auto/gpt-oss-20b  上游 provider key 失效 (503 no_model_available)
-- GitHub Models 退役 brownout; HuggingFace 网络不可达 —— 均已移除
-```
+## 文件
 
-- **判定承担统计**（train 1-400）：NIM super-120b 314 条 (78.5%) / OpenRouter ultra:free 42 条 (10.5%) / pattern 回退 44 条 (11%)。
+| 文件 | 说明 |
+|---|---|
+| `rag_bm25_tinybert.py` | 当前方案：BM25 定位 + LLM 判定 + 续跑 + 后端容错 |
+| `.tmp/rag_bm25.pbs` | Vanda 作业脚本（PBS，8 核，eval 200 + 全量） |
+| `rag_fact_verify.py` / `rag_run_audit.py` / `rag_llm_api.py` | 早期版本：IDF 检索 + 多平台模型管线（train 1-400 端到端 0.728），保留作对照 |
+| `train.csv` / `test.csv` / `original_data.csv` | 数据；`submission_bm25_tinybert.csv` 为当前提交 |
 
-## 环境变量（setx 持久化，代码零硬编码）
-
-`NVIDIA_API_KEY` / `MISTRAL_API_KEY` / `FREELLM_API_KEY` / `OPENROUTER_API_KEY`
-
-## 用法
+## 运行
 
 ```bash
-# 纯检索+pattern 全量 test（无API, ~3分钟）
-python rag_fact_verify.py
+# Vanda：令牌写 ~/rag/.env（chmod 600），pbs 内 set -a && . ./.env
+NVIDIA_API_KEY=nvapi-xxx
+OPENROUTER_API_KEY=sk-or-v1-xxx   # 可选，免费额度 50 次/天
+DEEPSEEK_API_KEY=sk-xxx           # 可选，优先级最低
 
-# LLM 流水线: train 前100条审计
-python rag_run_audit.py --eval-train 100 --workers 4
-
-# test 预测: 默认追加续跑(从 submission_test.csv 已有进度往后), --next 0 追完剩余
-python rag_run_audit.py --next 0 --workers 4
-
-# 全新全量重跑(忽略已有进度)
-python rag_run_audit.py --fresh --workers 4
+qsub ~/rag/.tmp/rag_bm25.pbs            # eval 200 + 全量
+python -u rag_bm25_tinybert.py --limit 20 --out sub20.csv   # 小样本
+python -u rag_bm25_tinybert.py --eval 200                   # 只评估
 ```
 
-## 踩坑记录
+环境变量：`CAND_K`(候选数) `CTX`(判定上下文段数) `WORKERS` `EXCERPT` `MAXTOK` `NIM_MODEL`。
 
-1. **NIM 模型下架**：`/models` 列表有缓存，推理 404 时直接换同系模型并实测。
-2. **ckpt 每 25 条才落盘**（`(i+1)%25`）：小批量任务 ckpt 为空属正常。
-3. **平台静默跳过**：环境变量缺失 → client=None → 被 `except: continue` 吞掉，流水线无提示地跳过该模型。排查平台为何没被调用时，先查环境变量再查代理（诊断脚本: `test_freellm.py` / `test_gemini.py`）。
-4. **解析**：judge 取响应第一个 `[01]`；换 reasoning 模型前必须先验证输出不带推理回显。
+## 踩坑
+
+1. **模型下架**：NIM 的 `nemotron-3-super-120b-a12b` 已 410 Gone；`/models` 列表不可信，必须实打实调一次。现可用：`nemotron-3.5-bolt-e4b`、`ising-calibration-1.5-31b`、`laguna-xs-2.1`。
+2. **推理型模型烧 token**：`finish_reason=length` 且 `content=None` 说明预算全花在 reasoning 上（ultra-550b 需 2k+ tokens、25s 每条），做批量判定不合适。
+3. **`{"match": 0}` 不是坏输出**：旧版把它当解析失败，40% 条目白重试三次后掉进规则回退，端到端被压掉约 20 个点；合法区间是 `1 <= match <= n`。
+4. **环境变量按 shell 生效**：`set -a; . ./.env; set +a` 只对当前 shell 有效，手动跑脚本漏了这两步就会「无令牌」静默降级。
+5. **词面检索已到顶**：金标约 8% 的文献不在语料中，定位上限约 0.92；与 0.95 的差距主要在判定侧（弱模型二分类 0.815）与长尾文献，再提分需语义向量检索 + 更强判定模型。
