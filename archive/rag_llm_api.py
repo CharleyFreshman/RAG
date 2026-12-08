@@ -1,7 +1,7 @@
 """
-基于大模型的事实验证系统: NVIDIA NIM(主力) + FreeLLM(次选) + OpenRouter(额度恢复后自动生效)。
+基于大模型的事实验证系统: NVIDIA NIM(主力) + OpenRouter(备用)。
 所有令牌一律从环境变量读取, 代码中不硬编码:
-  NVIDIA_API_KEY / FREELLM_API_KEY / OPENROUTER_API_KEY
+  NVIDIA_API_KEY / OPENROUTER_API_KEY
 """
 from openai import OpenAI
 import os
@@ -58,33 +58,9 @@ class OpinionAnalyzer:
             }
         ) if or_key else None
 
-        mistral_key = _env_key("MISTRAL_API_KEY")
-        self.clients["mistral"] = OpenAI(
-            base_url="https://api.mistral.ai/v1",
-            api_key=mistral_key,
-            timeout=150,
-            max_retries=1,
-        ) if mistral_key else None
-
-        # gemini_key = _env_key("GEMINI_API_KEY")
-        # self.clients["gemini"] = OpenAI(
-        #     base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
-        #     api_key=gemini_key,
-        #     timeout=150,
-        #     max_retries=1,
-        # ) if gemini_key else None
-
-        # fl_key = _env_key("FREELLM_API_KEY") or "EMPTY"  # 本地代理不校验, EMPTY仅为满足SDK非空要求
-        # self.clients["freellm"] = OpenAI(
-        #     base_url="http://localhost:3000/v1",
-        #     api_key=fl_key,
-        #     timeout=60,
-        #     max_retries=1,
-        # ) if fl_key else None
-
 
     def _resolve_framework(self, model_cfg: Dict) -> List[str]:
-        preferred = model_cfg.get("preferred", "freellm")
+        preferred = model_cfg.get("preferred", "nim")
         return [preferred] if self.clients.get(preferred) is not None else []
 
     def _call_standard(self, model_cfg: Dict, prompt: str) -> Tuple[bool, Optional[str], Optional[str]]:
@@ -199,47 +175,19 @@ class OpinionAnalyzer:
 
 MODEL_PIPELINE: List[Dict] = [
     {
-        "id": "nvidia/nemotron-3-super-120b-a12b",
+        "id": "nvidia/nemotron-3-ultra-550b-a55b",
         "preferred": "nim",
-        "reason": "主力: 推理质量好, 实测2s/条; ultra-550b/253b 8月30日下架",
-        "max_tokens": 512,
+        "reason": "主力: super-120b-a12b 已于 2026-10-03 410下架, 换同系 ultra-550b 实测可用 ~13s/条",
+        "max_tokens": 2048,
         "temp": 0.2
     },
-    # {
-    #     "id": "ministral-3b-2512",
-    #     "preferred": "mistral",
-    #     "reason": "Mistral 免费额度备用，高 TPM/RPS，适合轻量通用任务",
-    #     "max_tokens": 512,
-    #     "temp": 0.2
-    # },
     {
         "id": "nvidia/nemotron-3-ultra-550b-a55b:free",
         "preferred": "openrouter",
-        "reason": "备份: 推理质量最好，免费额度50次/天恢复后自动生效",
-        "max_tokens": 256,
+        "reason": "备份: 免费额度50次/天恢复后自动生效; reasoning 模型, max_tokens 必须≥2048 否则 content=None",
+        "max_tokens": 2048,
         "temp": 0.2
     },
-    # {
-    #     "id": "gemini-3.6-flash",
-    #     "preferred": "gemini",
-    #     "reason": "Gemini 免费额度备用",
-    #     "max_tokens": 512,
-    #     "temp": 0.2
-    # },
-    # {
-    #     "id": "auto",
-    #     "preferred": "freellm",
-    #     "reason": "次选: 实测最快(3-8s/条); 服务端自动路由, 无法指定模型",
-    #     "max_tokens": 512,
-    #     "temp": 0.2
-    # },
-    # {
-    #     "id": "openai/gpt-oss-20b",
-    #     "preferred": "freellm",
-    #     "reason": "次选备胎: 质量≈4o Mini, 速度与 auto 打平",
-    #     "max_tokens": 512,
-    #     "temp": 0.3
-    # },
 ]
 
 if __name__ == "__main__":
